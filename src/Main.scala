@@ -24,10 +24,10 @@ object Main {
 
     loaded match {
       case Left(error) =>
-        println("Ошибка конфигурации:\n" + Messages.error(error))
+        println("Ошибка конфигурации:\n" + Messages.errorMessage(error))
         sys.exit(1)
       case Right((path, config)) =>
-        Log.init(config.logFile).left.foreach(e => println("Предупреждение: " + Messages.error(e)))
+        Log.init(config.logFile).left.foreach(e => println("Предупреждение: " + Messages.errorMessage(e)))
         Log.info("Запуск приложения")
         Log.info("Конфигурация загружена и проверена")
         new App(path).run(config)
@@ -148,7 +148,7 @@ class App(configPath: Path) {
   // ---------- Вывод ошибок ----------
 
   private def showError(error: AppError): Unit = {
-    val text = Messages.error(error)
+    val text = Messages.errorMessage(error)
     println("Ошибка: " + text)
     error match {
       case _: InputError => () // ввод пользователя в журнал не пишем
@@ -157,7 +157,7 @@ class App(configPath: Path) {
   }
 
   private def showProblems(problems: List[AppError]): Unit =
-    problems.foreach(p => println("  - " + Messages.error(p)))
+    problems.foreach(p => println("  - " + Messages.errorMessage(p)))
 
   private def reportOverrides(cfg: AppConfig, name: String): Unit =
     PolicyResolver.resolve(name, cfg.policies).foreach { resolved =>
@@ -241,7 +241,12 @@ class App(configPath: Path) {
   // Количество символов: не указано — None, не число — ошибка
   private def askCount(where: String): Either[AppError, Option[Int]] =
     Eithers.sequenceOption(
-      Terminal.askOptional(s"Сколько символов оставить в $where: ").map(text => text.toIntOption.toRight(InvalidCountInput)))
+      Terminal.askOptional(s"Сколько символов оставить в $where: ")
+        .map(text => text
+          .toIntOption
+          .toRight(InvalidCountInput)
+        )
+    )
 
   // Какие дополнительные вопросы задать, определяется видом замены (ADT), а не сравнением строк
   private def askDetails(kind: ReplacementKind): Either[AppError, ReplacementDetails] = kind match {
@@ -250,7 +255,11 @@ class App(configPath: Path) {
       Right(ReplacementDetails(template = Terminal.askOptional("Шаблон, например user{number}@example.com: ")))
     case ReplacementKind.Values =>
       Right(ReplacementDetails(values =
-        Terminal.askOptional("Значения через ';': ").map(_.split(";").map(_.trim).filter(_.nonEmpty).toList).getOrElse(Nil)))
+        Terminal.askOptional("Значения через ';': ")
+          .map(_.split(";")
+            .map(_.trim)
+            .filter(_.nonEmpty).toList)
+          .getOrElse(Nil)))
     case ReplacementKind.Mask =>
       for {
         start <- askCount("начале")
@@ -403,7 +412,7 @@ class App(configPath: Path) {
     println(s"Файлов будет обработано: ${analyzed.size}")
     println(s"Файлов пропущено: ${p.scan.skipped.size}")
     p.scan.skipped.foreach(s => println("  " + Messages.skipped(s)))
-    failed.foreach { case (file, e) => println(s"  ошибка $file: ${Messages.error(e)}") }
+    failed.foreach { case (file, e) => println(s"  ошибка $file: ${Messages.errorMessage(e)}") }
 
     val counts = analyzed.flatMap(_.analysis.accepted).groupBy(_.rule.defn.id).map { case (id, list) => id -> list.size }
     println("\nОбнаружено:")
@@ -465,7 +474,7 @@ class App(configPath: Path) {
         val conflicts = analyzed.map(_.analysis.disputed.size).sum
 
         p.scan.skipped.foreach(s => println("  " + Messages.skipped(s)))
-        p.outcomes.foreach(o => o.analysis.left.foreach(e => println(s"  ошибка ${o.source.relative}: ${Messages.error(e)}")))
+        p.outcomes.foreach(o => o.analysis.left.foreach(e => println(s"  ошибка ${o.source.relative}: ${Messages.errorMessage(e)}")))
         println(s"Файлов к обработке: ${analyzed.size}, найдено совпадений: $matches, конфликтов: $conflicts")
 
         if (!state.previewed.contains(p.key)) {
@@ -528,12 +537,12 @@ class App(configPath: Path) {
     Log.info("Перезагрузка конфигурации")
     ConfigStore.loadValidated(configPath) match {
       case Right(newConfig) =>
-        Log.init(newConfig.logFile).left.foreach(e => println("Предупреждение: " + Messages.error(e)))
+        Log.init(newConfig.logFile).left.foreach(e => println("Предупреждение: " + Messages.errorMessage(e)))
         println("Конфигурация перезагружена.")
         Log.info("Конфигурация перезагружена")
         state.copy(config = newConfig, previewed = None)
       case Left(error) =>
-        println("Не удалось перезагрузить, используется предыдущая версия:\n" + Messages.error(error))
+        println("Не удалось перезагрузить, используется предыдущая версия:\n" + Messages.errorMessage(error))
         Log.warn("Перезагрузка не удалась, используется предыдущая конфигурация")
         state
     }

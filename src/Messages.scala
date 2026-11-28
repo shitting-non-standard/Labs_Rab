@@ -7,11 +7,11 @@ import java.time.format.DateTimeFormatter
 object Messages {
 
   private def list(problems: List[AppError]): String =
-    problems.map(p => "\n  - " + error(p)).mkString
+    problems.map(p => "\n  - " + errorMessage(p)).mkString
 
   // Текст для каждого варианта ошибки. Список вариантов закрыт (sealed), поэтому
   // компилятор предупредит, если добавить ошибку и забыть про текст.
-  def error(e: AppError): String = e match {
+  def errorMessage(e: AppError): String = e match {
     // ввод пользователя
     case UnknownCommand => "Неизвестная команда. Введите help."
     case MissingArgument(what) => s"Укажите $what"
@@ -35,7 +35,7 @@ object Messages {
     case NegativeKeepCount => "keepStart и keepEnd не могут быть отрицательными"
     case UnknownReplacementKind(kind) => s"способ замены '$kind' не поддерживается"
     // правила и политики
-    case InvalidRule(id, cause) => s"Правило '$id': ${error(cause)}"
+    case InvalidRule(id, cause) => s"Правило '$id': ${errorMessage(cause)}"
     case RuleWithoutId => "Есть правило без идентификатора"
     case DuplicateRuleId(policy, id) => s"Политика '$policy': повторяется идентификатор правила '$id'"
     case PolicyNotFound(name) => s"Политика '$name' не найдена"
@@ -109,7 +109,7 @@ object Messages {
       s"Создано замен: ${r.replacements.map(_._2).sum}")
     val perRule = r.replacements.map { case (id, n) => s"  правило $id: $n" }
     val tail = List(s"Конфликтов: ${r.conflicts}", s"Ошибок: ${r.errors.size}")
-    val failures = r.errors.map(f => s"  ${f.file}: ${error(f.error)}")
+    val failures = r.errors.map(f => s"  ${f.file}: ${errorMessage(f.error)}")
     val kept = r.kept.map(name => s"  не перезаписан: $name")
     val footer = List("Результат сохранён:", r.outputDir)
     (head ++ overrides ++ body ++ perRule ++ tail ++ failures ++ kept ++ footer).mkString("\n")
