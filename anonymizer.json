@@ -1,0 +1,162 @@
+{
+  "logFile" : "anonymizer.log",
+  "reportDirectory" : "reports",
+  "outputDirectory" : "anonymized",
+  "defaultPolicy" : "strict",
+  "preserveDirectoryStructure" : true,
+  "overwriteExistingFiles" : false,
+  "supportedExtensions" : [ ".txt", ".log", ".json", ".csv", ".xml", ".md" ],
+  "policies" : {
+    "personal-data" : {
+      "description" : "Персональные данные",
+      "rules" : [ {
+        "id" : "emails",
+        "description" : "Адреса электронной почты",
+        "matcher" : {
+          "type" : "builtin",
+          "value" : "email"
+        },
+        "replacement" : {
+          "type" : "pseudonym",
+          "template" : "user{number}@example.com"
+        },
+        "priority" : 100,
+        "enabled" : true
+      }, {
+        "id" : "phones",
+        "description" : "Телефонные номера",
+        "matcher" : {
+          "type" : "builtin",
+          "value" : "phone"
+        },
+        "replacement" : {
+          "type" : "constant",
+          "value" : "88005553535"
+        },
+        "priority" : 90,
+        "enabled" : true
+      }, {
+        "id" : "people",
+        "description" : "Имена людей (словарь)",
+        "matcher" : {
+          "type" : "dictionary",
+          "value" : "dictionaries/people.txt"
+        },
+        "replacement" : {
+          "type" : "constant",
+          "value" : "[ДАННЫЕ УДАЛЕНЫ]"
+        },
+        "priority" : 60,
+        "enabled" : true
+      }, {
+        "id" : "organizations",
+        "description" : "Названия организаций (словарь)",
+        "matcher" : {
+          "type" : "dictionary",
+          "value" : "dictionaries/organizations.txt"
+        },
+        "replacement" : {
+          "type" : "constant",
+          "value" : "[ДАННЫЕ УДАЛЕНЫ]"
+        },
+        "priority" : 60,
+        "enabled" : true
+      }, {
+        "id" : "other-values",
+        "description" : "Прочие значения (словарь)",
+        "matcher" : {
+          "type" : "dictionary",
+          "value" : "dictionaries/other.txt"
+        },
+        "replacement" : {
+          "type" : "constant",
+          "value" : "[ДАННЫЕ УДАЛЕНЫ]"
+        },
+        "priority" : 60,
+        "enabled" : true
+      } ]
+    },
+    "credentials" : {
+      "description" : "Пароли и ключи доступа",
+      "rules" : [ {
+        "id" : "passwords",
+        "description" : "Пароли",
+        "matcher" : {
+          "type" : "builtin",
+          "value" : "password"
+        },
+        "replacement" : {
+          "type" : "constant",
+          "value" : "$1PASSWORD"
+        },
+        "priority" : 210,
+        "enabled" : true
+      }, {
+        "id" : "keys",
+        "description" : "Токены и ключи доступа",
+        "matcher" : {
+          "type" : "builtin",
+          "value" : "token"
+        },
+        "replacement" : {
+          "type" : "constant",
+          "value" : "$1KEY"
+        },
+        "priority" : 200,
+        "enabled" : true
+      } ]
+    },
+    "network-data" : {
+      "description" : "IP-адреса и ссылки",
+      "rules" : [ {
+        "id" : "ips",
+        "description" : "IP-адреса",
+        "matcher" : {
+          "type" : "builtin",
+          "value" : "ipv4"
+        },
+        "replacement" : {
+          "type" : "pseudonym",
+          "template" : "127.0.0.{number}"
+        },
+        "priority" : 70,
+        "enabled" : true
+      }, {
+        "id" : "urls",
+        "description" : "URL",
+        "matcher" : {
+          "type" : "builtin",
+          "value" : "url"
+        },
+        "replacement" : {
+          "type" : "constant",
+          "value" : "ЗДЕСЬ МОГЛА БЫТЬ ВАША РЕКЛАМА"
+        },
+        "priority" : 300,
+        "enabled" : true
+      } ]
+    },
+    "strict" : {
+      "description" : "Полная очистка перед публикацией",
+      "includes" : [ "personal-data", "credentials", "network-data" ],
+      "rules" : [ ]
+    },
+    "test" : {
+      "description" : "test",
+      "rules" : [ {
+        "id" : "exact",
+        "description" : "word",
+        "matcher" : {
+          "type" : "exact",
+          "value" : "Орион"
+        },
+        "replacement" : {
+          "type" : "constant",
+          "value" : "x"
+        },
+        "priority" : 50,
+        "enabled" : true
+      } ]
+    }
+  }
+}
