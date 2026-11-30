@@ -1,5 +1,6 @@
 // ===== Обработка текста и файлов =====
-// Функции возвращают данные или Either[AppError, ...]. Вывода на экран и чтения ввода здесь нет.
+// Алгоритмы анализа возвращают данные; операции с файлами возвращают IO.
+// Вывода на экран и чтения ввода здесь нет.
 
 import java.nio.ByteBuffer
 import java.nio.charset.{CharacterCodingException, CodingErrorAction, StandardCharsets}
@@ -99,7 +100,8 @@ object Scanner {
   private case class Present(file: Path, relative: Path) extends Entry
   private case class Absent(name: String) extends Entry
 
-  def scan(paths: List[Path], recursive: Boolean, cfg: AppConfig): Either[AppError, Scan] = {
+  // # IO: Весь обход файловой системы отложен в IO.delay; внутренние помощники выполняются внутри него.
+  def scan(paths: List[Path], recursive: Boolean, cfg: AppConfig): IO[Either[AppError, Scan]] = IO.delay {
     val outDir = Workspace.resolve(cfg.outputDirectory)
     val repDir = Workspace.resolve(cfg.reportDirectory)
 
@@ -184,15 +186,16 @@ case class Written(changes: List[Change]) extends WriteResult
 case object KeptExisting extends WriteResult
 
 object Processor {
-
-  private def stampOf(p: Path): Either[AppError, FileStamp] =
-    Safe(FileStamp(Files.getLastModifiedTime(p).toMillis, Files.size(p))) {
+  // # IO: Чтение метаданных является файловым эффектом, даже если содержимое файла не читается.
+  private def stampOf(p: Path): IO[Either[AppError, FileStamp]] =
+    IO.delay(Safe(FileStamp(Files.getLastModifiedTime(p).toMillis, Files.size(p))) {
       case _: java.io.IOException => FileIoError
-    }
+    })
 
-  // Строгое чтение UTF-8: неверные байты дают ошибку, а не молча портятся
-  private def readUtf8(path: Path): Either[AppError, String] =
-    Safe {
+  // Ошибочная кодировка не заменяется автоматически: выдаём UnsupportedEncoding.
+  // # IO: Чтение байтов и декодирование выполняются при run(); Safe сохраняет типизированную ошибку.
+  private def readUtf8(path: Path): IO[Either[AppError, String]] =
+    IO.delay(Safe {
       val decoder = StandardCharsets.UTF_8.newDecoder()
         .onMalformedInput(CodingErrorAction.REPORT)
         .onUnmappableCharacter(CodingErrorAction.REPORT)
@@ -200,72 +203,76 @@ object Processor {
     } {
       case _: CharacterCodingException => UnsupportedEncoding
       case _: java.io.IOException => FileIoError
+    })
+
+  // Ошибка одного файла не прерывает обработку остальных.
+  // # IO: IO.traverse сохраняет порядок файлов и не останавливает анализ при ошибке одного файла.
+  def analyzeAll(scan: Scan, rules: List[Rule]): IO[List[FileOutcome]] =
+    IO.traverse(scan.files) { f =>
+      stampOf(f.path).flatMap {
+        case Left(error) => IO.pure(FileOutcome(f, Left(error)))
+        case Right(stamp) =>
+          readUtf8(f.path).map(_.map(text => FileAnalysis(Engine.analyze(text, rules), stamp)))
+            .map(result => FileOutcome(f, result))
+      }
     }
 
-  // Анализ всех файлов. Ошибка одного файла не останавливает остальные.
-  def analyzeAll(scan: Scan, rules: List[Rule]): List[FileOutcome] =
-    scan.files.map { f =>
-      FileOutcome(
-        f,
-        for {
-          stamp <- stampOf(f.path)
-          text <- readUtf8(f.path)
-        } yield FileAnalysis(Engine.analyze(text, rules), stamp))
-    }
-
-  // Куда будет записана копия исходного файла
   private def targetOf(source: SourceFile, outDir: Path, cfg: AppConfig): Path =
     outDir.resolve(
       if (cfg.preserveDirectoryStructure) source.relative
       else Option(source.relative.getFileName).getOrElse(source.relative))
 
-  // Имена исходных файлов, для которых результат уже существует. По этому списку интерфейс
-  // решает, нужно ли спрашивать пользователя о перезаписи. Сама функция ничего не спрашивает.
-  def existingTargets(outcomes: List[FileOutcome], cfg: AppConfig): List[String] = {
-    val outDir = Workspace.resolve(cfg.outputDirectory)
-    outcomes
-      .filter(o => o.analysis.isRight)
-      .filter(o => Files.exists(targetOf(o.source, outDir, cfg)))
-      .map(o => o.source.relative.toString)
-  }
+  // # IO: Проверка Files.exists выполняется в IO до вопроса о перезаписи.
+  def existingTargets(outcomes: List[FileOutcome], cfg: AppConfig): IO[List[String]] =
+    IO.delay {
+      val outDir = Workspace.resolve(cfg.outputDirectory)
+      outcomes.filter(_.analysis.isRight)
+        .filter(o => Files.exists(targetOf(o.source, outDir, cfg)))
+        .map(o => o.source.relative.toString)
+    }
 
-  // Проверяет, что исходный файл не менялся, и записывает результат
+  // # IO: Сначала проверяем метаданные исходника, затем при успехе записываем результат.
   private def store(
       outcome: FileOutcome,
       file: FileAnalysis,
       target: Path,
-      rendered: (String, List[Change])): Either[AppError, WriteResult] =
-    for {
-      current <- stampOf(outcome.source.path)
-      _ <- Either.cond(current == file.stamp, (), SourceChanged)
-      _ <- Safe {
-        Option(target.getParent).foreach(d => Files.createDirectories(d))
-        Files.write(target, rendered._1.getBytes(StandardCharsets.UTF_8))
-        ()
-      } {
-        case _: java.io.IOException => FileIoError
+      rendered: (String, List[Change])): IO[Either[AppError, WriteResult]] =
+    stampOf(outcome.source.path).flatMap {
+      case Left(error) => IO.pure(Left(error))
+      case Right(current) if current != file.stamp => IO.pure(Left(SourceChanged))
+      case Right(_) => IO.delay {
+        Safe {
+          Option(target.getParent).foreach(d => Files.createDirectories(d))
+          Files.write(target, rendered._1.getBytes(StandardCharsets.UTF_8))
+          Written(rendered._2): WriteResult
+        } {
+          case _: java.io.IOException => FileIoError
+        }
       }
-    } yield Written(rendered._2)
+    }
 
-  // Обрабатывает один файл. Замена выполняется всегда (так нумерация псевдонимов не зависит от того,
-  // перезаписан ли файл); существующий результат остаётся нетронутым, если пользователь не разрешил перезапись.
+  // # IO: Рендерим до проверки перезаписи, сохраняя исходный порядок псевдонимов.
   private def writeOne(
       outcome: FileOutcome,
       outDir: Path,
       cfg: AppConfig,
       withDisputed: Boolean,
       overwrite: OverwritePolicy,
-      book: PseudonymBook): Either[AppError, WriteResult] =
-    for {
-      file <- outcome.analysis
-      rendered = Engine.render(file.analysis, withDisputed, book)
-      target = targetOf(outcome.source, outDir, cfg)
-      result <-
-        if (Files.exists(target) && overwrite == KeepExisting) Right(KeptExisting: WriteResult)
+      book: PseudonymBook): IO[Either[AppError, WriteResult]] =
+    outcome.analysis match {
+      case Left(error) => IO.pure(Left(error))
+      case Right(file) => for {
+        rendered <- IO.delay(Engine.render(file.analysis, withDisputed, book))
+        target = targetOf(outcome.source, outDir, cfg)
+        exists <- IO.delay(Files.exists(target))
+        result <- if (exists && overwrite == KeepExisting)
+          IO.pure(Right(KeptExisting: WriteResult))
         else store(outcome, file, target, rendered)
-    } yield result
+      } yield result
+    }
 
-  // Создаёт анонимизированные копии. Исходные файлы не изменяются.
+  // Сохраняет порядок обработки; одна книга псевдонимов на все файлы.
+  // # IO: Один PseudonymBook на операцию; эффекты записи последовательны, время отчёта тоже отложено.
   def writeCopies(
       policy: String,
       resolved: ResolvedPolicy,
@@ -273,39 +280,38 @@ object Processor {
       outcomes: List[FileOutcome],
       cfg: AppConfig,
       withDisputed: Boolean,
-      overwrite: OverwritePolicy): Report = {
+      overwrite: OverwritePolicy): IO[Report] =
+    for {
+      started <- IO.delay(LocalDateTime.now())
+      outDir = Workspace.resolve(cfg.outputDirectory)
+      book <- IO.delay(new PseudonymBook)
+      results <- IO.traverse(outcomes) { o =>
+        writeOne(o, outDir, cfg, withDisputed, overwrite, book).map(result => (o, result))
+      }
+      finished <- IO.delay(LocalDateTime.now())
+    } yield {
+      val changes = results.collect { case (_, Right(Written(done))) => done }.flatten
+      val ruleIds = changes.map(_.ruleId).distinct
+      val failures = results.collect { case (o, Left(error)) =>
+        FileFailure(o.source.relative.toString, error)
+      }
+      val kept = results.collect { case (o, Right(KeptExisting)) => o.source.relative.toString }
+      val conflicts = outcomes.collect { case FileOutcome(_, Right(a)) => a.analysis.disputed.size }.sum
 
-    val started = LocalDateTime.now()
-    val outDir = Workspace.resolve(cfg.outputDirectory)
-    val book = new PseudonymBook // один набор псевдонимов на всю операцию
-
-    // List.map выполняется по порядку, поэтому нумерация псевдонимов повторяема
-    val results = outcomes.map(o => (o, writeOne(o, outDir, cfg, withDisputed, overwrite, book)))
-
-    val changes = results.flatMap { case (_, result) =>
-      result.toOption.collect { case Written(done) => done }
-    }.flatten
-    val ruleIds = changes.map(_.ruleId).distinct
-    val failures = results.flatMap { case (o, result) =>
-      result.left.toOption.map(error => FileFailure(o.source.relative.toString, error))
+      Report(
+        policy = policy,
+        included = resolved.policies,
+        overrides = resolved.overrides,
+        started = started,
+        finished = finished,
+        processed = results.count { case (_, result) => result.exists(r => r != KeptExisting) },
+        skipped = scan.skipped.size,
+        replacements = ruleIds.map(id => id -> changes.count(_.ruleId == id)),
+        conflicts = conflicts,
+        errors = failures,
+        kept = kept,
+        outputDir = outDir.toString)
     }
-    val kept = results.collect { case (o, Right(KeptExisting)) => o.source.relative.toString }
-    val conflicts = outcomes.flatMap(o => o.analysis.toOption).map(_.analysis.disputed.size).sum
-
-    Report(
-      policy = policy,
-      included = resolved.policies,
-      overrides = resolved.overrides,
-      started = started,
-      finished = LocalDateTime.now(),
-      processed = results.count { case (_, result) => result.exists(r => r != KeptExisting) },
-      skipped = scan.skipped.size,
-      replacements = ruleIds.map(id => id -> changes.count(_.ruleId == id)),
-      conflicts = conflicts,
-      errors = failures,
-      kept = kept,
-      outputDir = outDir.toString)
-  }
 }
 
 // ===== Подготовка операции (общая для preview и anonymize) =====
@@ -320,20 +326,36 @@ case class Prepared(
     key: String) // политика + пути + режим: по ключу узнаём, выполнялся ли preview
 
 object Anonymization {
-  // Цепочка шагов: каждый может завершиться ошибкой, первая ошибка прекращает цепочку.
-  def prepare(cfg: AppConfig, request: ScanRequest, selection: Selection): Either[AppError, Prepared] = {
+  // Все потенциальные файловые операции выполняются внутри IO.
+  // # IO: Последовательно проверяем политику, собираем правила, сканируем и читаем файлы через IO.
+  def prepare(cfg: AppConfig, request: ScanRequest, selection: Selection): IO[Either[AppError, Prepared]] = {
     val (paths, recursive) =
       if (request.paths.nonEmpty) (request.paths, request.recursive)
       else (selection.paths, selection.recursive)
-    for {
-      _ <- PolicyOps.find(cfg, request.policy)
-      _ <- Validator.ensureValid(request.policy, cfg)
-      resolved <- PolicyResolver.resolve(request.policy, cfg.policies)
-      rules <- Eithers.traverse(resolved.rules.filter(_.enabled))(r => Rule.from(r))
-      _ <- Either.cond(paths.nonEmpty, (), NoPathsSelected)
-      scan <- Scanner.scan(paths, recursive, cfg)
-      outcomes = Processor.analyzeAll(scan, rules)
-    } yield Prepared(request.policy, resolved, rules, scan, outcomes, paths,
-      s"${request.policy}|${paths.mkString(",")}|$recursive")
+
+    PolicyOps.find(cfg, request.policy) match {
+      case Left(error) => IO.pure(Left(error))
+      case Right(_) => Validator.ensureValid(request.policy, cfg).flatMap {
+        case Left(error) => IO.pure(Left(error))
+        case Right(_) => PolicyResolver.resolve(request.policy, cfg.policies) match {
+          case Left(error) => IO.pure(Left(error))
+          case Right(resolved) =>
+            IO.traverse(resolved.rules.filter(_.enabled))(r => Rule.from(r)).flatMap { checks =>
+              Eithers.traverse(checks)(result => result) match {
+                case Left(error) => IO.pure(Left(error))
+                case Right(rules) =>
+                  if (paths.isEmpty) IO.pure(Left(NoPathsSelected))
+                  else Scanner.scan(paths, recursive, cfg).flatMap {
+                    case Left(error) => IO.pure(Left(error))
+                    case Right(scan) => Processor.analyzeAll(scan, rules).map { outcomes =>
+                      Right(Prepared(request.policy, resolved, rules, scan, outcomes, paths,
+                        s"${request.policy}|${paths.mkString(",")}|$recursive"))
+                    }
+                  }
+              }
+            }
+        }
+      }
+    }
   }
 }

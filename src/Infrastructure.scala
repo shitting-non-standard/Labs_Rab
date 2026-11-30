@@ -59,28 +59,39 @@ object ConfigStore {
 
   private val mapper = JsonMapper.builder().build()
 
-  // Читает конфигурацию и проверяет её целиком
-  def loadValidated(path: Path): Either[AppError, AppConfig] =
-    for {
-      cfg <- load(path)
-      _ <- Validator.ensureConfigValid(cfg)
-    } yield cfg
+  // Читает конфигурацию и проверяет её целиком. Чтение файла отложено до run().
+  // # IO: flatMap запускает проверку только после успешной загрузки; Either сохраняет причину ошибки.
+  def loadValidated(path: Path): IO[Either[AppError, AppConfig]] =
+    load(path).flatMap {
+      case Left(error) => IO.pure(Left(error))
+      case Right(cfg) => Validator.ensureConfigValid(cfg).map(_.map(_ => cfg))
+    }
 
-  def load(path: Path): Either[AppError, AppConfig] =
-    for {
-      text <- Safe(Files.readString(path)) { case _: Exception => ConfigUnreadable(path.toString) }
-      root <- Safe(mapper.readValue(text, classOf[Object])) { case _: Exception => ConfigMalformed }
-      cfg <- parse(root)
-    } yield cfg
+  // # IO: Files.readString находится внутри delay: создание IO не читает файл.
+  def load(path: Path): IO[Either[AppError, AppConfig]] =
+    IO.delay {
+      for {
+        text <- Safe(Files.readString(path)) {
+          case _: Exception => ConfigUnreadable(path.toString)
+        }
+        root <- Safe(mapper.readValue(text, classOf[Object])) {
+          case _: Exception => ConfigMalformed
+        }
+        cfg <- parse(root)
+      } yield cfg
+    }
 
-  def save(path: Path, cfg: AppConfig): Either[AppError, Unit] =
-    Safe {
-      // сначала целиком готовим текст: ошибка сериализации не испортит старый файл
-      val text = mapper.writerWithDefaultPrettyPrinter().writeValueAsString(toJson(cfg))
-      Files.writeString(path, text)
-      ()
-    } {
-      case _: Exception => ConfigSaveFailed
+  // # IO: Сериализация и запись конфигурации выполняются только при run().
+  def save(path: Path, cfg: AppConfig): IO[Either[AppError, Unit]] =
+    IO.delay {
+      Safe {
+        // Сначала готовим текст, потом пишем: сериализация не портит старый файл.
+        val text = mapper.writerWithDefaultPrettyPrinter().writeValueAsString(toJson(cfg))
+        Files.writeString(path, text)
+        ()
+      } {
+        case _: Exception => ConfigSaveFailed
+      }
     }
 
   // ---------- Чтение значений из JSON с проверкой типа ----------

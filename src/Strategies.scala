@@ -74,32 +74,41 @@ object BuiltinType {
 // Factory: по ADT-описанию создаёт Matcher. Ошибкой может закончиться только компиляция
 // регулярного выражения и чтение словаря — это возвращается как значение.
 object MatcherFactory {
-  def create(spec: MatcherSpec): Either[AppError, Matcher] = spec match {
-    case ExactSpec(value) => Right(new RegexMatcher(Pattern.compile(Pattern.quote(value))))
-    case RegexSpec(pattern) =>
+  // Даже чтение словаря не выполняется до IO.run().
+  // # IO: Единый тип IO[Either] нужен, так как одна из стратегий читает словарь с диска.
+  def create(spec: MatcherSpec): IO[Either[AppError, Matcher]] = spec match {
+    case DictionarySpec(path) =>
+      dictionaryPattern(path).map(_.map(p => new RegexMatcher(p)))
+    // # IO: Остальные стратегии возвращают IO того же типа; повторный match не нужен.
+    case ExactSpec(value) => IO.delay(Right(new RegexMatcher(Pattern.compile(Pattern.quote(value)))))
+    case RegexSpec(pattern) => IO.delay {
       Safe(new RegexMatcher(Pattern.compile(pattern))) {
         case e: PatternSyntaxException => InvalidRegex(e.getDescription)
       }
-    case DictionarySpec(path) => dictionaryPattern(path).map(p => new RegexMatcher(p))
-    case BuiltinSpec(builtin) => Right(new RegexMatcher(builtin.pattern))
+    }
+    case BuiltinSpec(builtin) => IO.delay(Right(new RegexMatcher(builtin.pattern)))
   }
 
-  // Словарь: текстовый файл UTF-8, одно значение в строке; строки с # — комментарии
-  private def dictionaryPattern(file: String): Either[AppError, Pattern] = {
-    val words: Either[AppError, List[String]] = Safe {
-      Files.readAllLines(Workspace.resolve(file), StandardCharsets.UTF_8).asScala
-        .map(_.trim).filter(w => w.nonEmpty && !w.startsWith("#")).toList
-    } {
-      case _: Exception => DictionaryUnreadable(file)
+  // Словарь: UTF-8, одно значение в строке; строки с # — комментарии.
+  // # IO: Чтение UTF-8 отложено, а компиляция выражения выполняется после успешного чтения.
+  private def dictionaryPattern(file: String): IO[Either[AppError, Pattern]] =
+    IO.delay {
+      val words: Either[AppError, List[String]] = Safe {
+        Files.readAllLines(Workspace.resolve(file), StandardCharsets.UTF_8).asScala
+          .map(_.trim)
+          .filter(_.nonEmpty)
+          .filterNot(_.startsWith("#")) // Строки с # — комментарии, а не значения словаря.
+          .toList
+      } {
+        case _: Exception => DictionaryUnreadable(file)
+      }
+      words.map(compileDictionary)
     }
-    words.map(compileDictionary)
-  }
 
   private def compileDictionary(words: List[String]): Pattern =
     if (words.isEmpty) {
-      Pattern.compile("(?!)") // пустой словарь ничего не находит
+      Pattern.compile("(?!)")
     } else {
-      // длинные значения первыми; слово должно быть отдельным (не частью другого слова)
       val alternatives = words.sortBy(w => -w.length).map(w => Pattern.quote(w)).mkString("|")
       Pattern.compile(
         """(?<![\p{L}\p{N}_])(?:""" + alternatives + """)(?![\p{L}\p{N}_])""",
@@ -189,9 +198,11 @@ object ReplacementFactory {
 class Rule(val defn: RuleDef, val matcher: Matcher, val replacement: Replacement)
 
 object Rule {
-  // Ошибка, найденная при сборке, помечается идентификатором правила
-  def from(d: RuleDef): Either[AppError, Rule] =
-    MatcherFactory.create(d.matcher)
-      .map(m => new Rule(d, m, ReplacementFactory.create(d.replacement)))
-      .left.map(cause => InvalidRule(d.id, cause))
+  // Ошибка при сборке помечается идентификатором правила; чтение словаря ленивое.
+  // # IO: Внешний map относится к IO; внутренний map — к успешному результату Either.
+  def from(d: RuleDef): IO[Either[AppError, Rule]] =
+    MatcherFactory.create(d.matcher).map { matcher =>
+      matcher.map(m => new Rule(d, m, ReplacementFactory.create(d.replacement)))
+        .left.map(cause => InvalidRule(d.id, cause))
+    }
 }

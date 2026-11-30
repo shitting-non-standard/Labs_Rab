@@ -1,5 +1,6 @@
 // ===== Политики: раскрытие, проверка, операции =====
-// Всё здесь — чистые функции: они принимают данные и возвращают данные или ошибку.
+// Раскрытие политик и операции с данными — чистые функции.
+// Проверка правил может читать словари, поэтому возвращает IO.
 // Вывода на экран, чтения ввода и записи в журнал здесь нет.
 
 import scala.annotation.tailrec
@@ -64,19 +65,20 @@ object PolicyResolver {
 
 // ---------- Проверка ----------
 object Validator {
-
-  // Все проблемы политики и включённых в неё политик. Пустой список = ошибок нет.
-  def validatePolicy(name: String, cfg: AppConfig): List[AppError] =
+  // Валидация может читать словари, поэтому сама является IO.
+  // # IO: IO.traverse проверяет все правила, включая словарные, и возвращает все ошибки.
+  def validatePolicy(name: String, cfg: AppConfig): IO[List[AppError]] =
     PolicyResolver.resolve(name, cfg.policies) match {
-      case Left(error) => List(error)
+      case Left(error) => IO.pure(List(error))
       case Right(resolved) =>
-        val duplicates = resolved.policies.flatMap { p =>
-          cfg.policies.get(p).toList.flatMap(policy => duplicateIds(p, policy.rules))
+        IO.traverse(resolved.rules)(r => Rule.from(r)).map { results =>
+          val duplicates = resolved.policies.flatMap { p =>
+            cfg.policies.get(p).toList.flatMap(policy => duplicateIds(p, policy.rules))
+          }
+          val withoutId = resolved.rules.filter(_.id.isBlank).map(_ => RuleWithoutId)
+          val broken = results.collect { case Left(error) => error }
+          duplicates ++ withoutId ++ broken
         }
-        val withoutId = resolved.rules.filter(_.id.isBlank).map(_ => RuleWithoutId)
-        // каждое правило пробуем "собрать": так находятся ошибки поиска и замены
-        val broken = resolved.rules.flatMap(r => Rule.from(r).left.toOption)
-        duplicates ++ withoutId ++ broken
     }
 
   private def duplicateIds(policy: String, rules: List[RuleDef]): List[AppError] = {
@@ -84,22 +86,25 @@ object Validator {
     ids.diff(ids.distinct).distinct.map(id => DuplicateRuleId(policy, id))
   }
 
-  def ensureValid(name: String, cfg: AppConfig): Either[AppError, Unit] =
-    validatePolicy(name, cfg) match {
+  // # IO: Пустой список ошибок становится Right(()), непустой — Left(PolicyRejected).
+  def ensureValid(name: String, cfg: AppConfig): IO[Either[AppError, Unit]] =
+    validatePolicy(name, cfg).map {
       case Nil => Right(())
       case problems => Left(PolicyRejected(name, problems))
     }
 
-  // Проверка всей конфигурации
-  def validateConfig(cfg: AppConfig): List[AppError] = {
+  // # IO: Эффекты проверки политик объединены через traverse, ошибки собираются после выполнения.
+  def validateConfig(cfg: AppConfig): IO[List[AppError]] = {
     val general =
       if (cfg.policies.contains(cfg.defaultPolicy)) Nil
       else List(DefaultPolicyMissing(cfg.defaultPolicy))
-    (general ++ cfg.policies.keys.toList.flatMap(n => validatePolicy(n, cfg))).distinct
+    IO.traverse(cfg.policies.keys.toList)(n => validatePolicy(n, cfg))
+      .map(all => (general ++ all.flatten).distinct)
   }
 
-  def ensureConfigValid(cfg: AppConfig): Either[AppError, Unit] =
-    validateConfig(cfg) match {
+  // # IO: map преобразует результат проверки без дополнительного ввода-вывода.
+  def ensureConfigValid(cfg: AppConfig): IO[Either[AppError, Unit]] =
+    validateConfig(cfg).map {
       case Nil => Right(())
       case problems => Left(ConfigInvalid(problems))
     }
@@ -117,9 +122,10 @@ object PolicyOps {
     Either.cond(!cfg.policies.contains(name), name, PolicyAlreadyExists(name))
 
   // Новая конфигурация с добавленной или заменённой политикой. Политика должна быть корректной.
-  def put(cfg: AppConfig, name: String, policy: Policy): Either[AppError, AppConfig] = {
+  // # IO: Возвращаем новую конфигурацию только после успешной IO-проверки; запись выполняет ConfigStore.
+  def put(cfg: AppConfig, name: String, policy: Policy): IO[Either[AppError, AppConfig]] = {
     val updated = cfg.copy(policies = cfg.policies.updated(name, policy))
-    Validator.ensureValid(name, updated).map(_ => updated)
+    Validator.ensureValid(name, updated).map(_.map(_ => updated))
   }
 
   // Новая конфигурация без политики. Нельзя удалить политику по умолчанию или включённую в другую.
@@ -169,8 +175,10 @@ object RuleBuilder {
   // Превращает ответы в правило: разбирает способ поиска и замены, проверяет приоритет, создаёт
   // идентификатор и сразу проверяет, что правило собирается (например, выражение корректно).
   // Не указанное число символов для маски означает "0 символов": это явное значение по умолчанию.
-  def build(draft: RuleDraft, taken: Set[String]): Either[AppError, RuleDef] =
-    for {
+  // # IO: Сначала чисто разбираем параметры. Только проверка Rule.from может читать файл словаря.
+  // При ошибке разбора Rule.from не вызывается, а прежняя ошибка возвращается через IO.pure.
+  def build(draft: RuleDraft, taken: Set[String]): IO[Either[AppError, RuleDef]] = {
+    val prepared: Either[AppError, RuleDef] = for {
       matcher <- MatcherSpec.parse(draft.matcherKind, draft.matcherValue)
       replacement <- ReplacementSpec.parse(
         draft.replacementKind,
@@ -180,9 +188,13 @@ object RuleBuilder {
         draft.details.keepStart.getOrElse(0),
         draft.details.keepEnd.getOrElse(0))
       priority <- draft.priority.toRight(InvalidPriorityInput)
-      rule = RuleDef(RuleIds.generate(matcher, taken), draft.description, matcher, replacement, priority, enabled = true)
-      _ <- Rule.from(rule)
-    } yield rule
+    } yield RuleDef(RuleIds.generate(matcher, taken), draft.description, matcher, replacement, priority, enabled = true)
+
+    prepared match {
+      case Left(error) => IO.pure(Left(error))
+      case Right(rule) => Rule.from(rule).map(_.map(_ => rule))
+    }
+  }
 }
 
 // Автоматические идентификаторы правил: пользователь их не вводит.

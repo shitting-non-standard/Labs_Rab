@@ -30,5 +30,6 @@ case class Menu[A](title: String, items: ListMap[String, MenuItem[A]] = ListMap.
     (title + ":") :: items.values.toList.map(i => "  " + i.usage.padTo(width, ' ') + "  " + i.description)
   }
 
-  def print(): Unit = lines.foreach(l => println(l))
+  // # IO: IO.foreach описывает вывод всех строк меню; сам метод не печатает.
+  def print(): IO[Unit] = IO.foreach(lines)(line => IO.println(line))
 }
